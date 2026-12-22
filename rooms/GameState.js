@@ -14,6 +14,7 @@ class GameState extends Schema {
         this.itemNeedsTarget = false;
         this.auctionWinnerId = "";
         this.gameWinnerId = "";
+        this.roomCode = "";
     }
 }
 
@@ -26,5 +27,6 @@ type("string")(GameState.prototype, "itemDesc");
 type("boolean")(GameState.prototype, "itemNeedsTarget");
 type("string")(GameState.prototype, "auctionWinnerId");
 type("string")(GameState.prototype, "gameWinnerId");
+type("string")(GameState.prototype, "roomCode");
 
 module.exports = { GameState };

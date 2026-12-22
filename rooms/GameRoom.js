@@ -2,6 +2,7 @@ const { Room } = require("colyseus");
 const { GameState } = require("./GameState");
 const { PlayerState, START_HP, START_SOULS, MAX_ARMOR } = require("./PlayerState");
 const { ITEMS } = require("./items");
+const registry = require("./registry");
 
 const TIMINGS = {
     normal: { itemReveal: 3000, betting: 15000, result: 5000, itemAction: 10000, resolution: 2500 },
@@ -11,17 +12,53 @@ const TIMINGS = {
 const MIN_PLAYERS = 2;
 // доход каждого живого игрока в начале раунда (со второго), чтобы экономика не вымирала
 const ROUND_INCOME = 2;
+// без 0/O/1/I, чтобы код не перепутали, когда диктуешь его через аудиторию
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_RE = /^[A-HJ-NP-Z2-9]{4}$/;
+
+function makeCode() {
+    let code = "";
+    for (let i = 0; i < 4; i++) {
+        code += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
+    }
+    return code;
+}
 
 class GameRoom extends Room {
     onCreate(options) {
+        const opts = options || {};
         this.maxClients = 4;
         this.setState(new GameState());
-        this.timings = options && options.fastTimings ? TIMINGS.fast : TIMINGS.normal;
+        this.timings = opts.fastTimings ? TIMINGS.fast : TIMINGS.normal;
 
-        // itemSequence нужен автотесту: фиксированные лоты вместо случайных,
-        // чтобы проверять эффекты точными числами
-        this.itemSequence = options && Array.isArray(options.itemSequence) && options.itemSequence.length
-            ? options.itemSequence
+        // код комнаты: берём переданный, если он валиден и свободен, иначе генерируем
+        let code = typeof opts.roomCode === "string" ? opts.roomCode.trim().toUpperCase() : "";
+        if (!CODE_RE.test(code) || registry.hasCode(code)) {
+            do { code = makeCode(); } while (registry.hasCode(code));
+        }
+        this.roomCode = code;
+        this.isPublic = opts.isPublic !== false;
+        this.hostName = typeof opts.name === "string" && opts.name.trim()
+            ? opts.name.trim().slice(0, 20)
+            : "Хост";
+        this.state.roomCode = code;
+
+        // приватную комнату joinOrCreate не видит, войти можно только по коду через joinById
+        if (!this.isPublic) this.setPrivate(true);
+
+        registry.register({
+            roomId: this.roomId,
+            code,
+            public: this.isPublic,
+            host: this.hostName,
+            players: 0,
+            maxClients: this.maxClients,
+            locked: false,
+        });
+
+        // itemSequence нужен автотесту: фиксированные лоты вместо случайных
+        this.itemSequence = Array.isArray(opts.itemSequence) && opts.itemSequence.length
+            ? opts.itemSequence
             : null;
 
         // суммы ставок вне схемы, иначе schema разошлёт их всем до раскрытия
@@ -92,19 +129,30 @@ class GameRoom extends Room {
             this.restartMatch();
         });
 
-        console.log(`[Комната ${this.roomId}] создана (тайминги: ${options && options.fastTimings ? "быстрые, тест" : "обычные"}).`);
+        console.log(`[Комната ${this.roomId}] создана, код ${code}, тип: ${this.isPublic ? "открытая" : "приватная"}.`);
     }
 
     onJoin(client, options) {
         if (this.state.phase !== "waiting") {
             throw new Error("Матч уже идёт — подключение к активной партии запрещено.");
         }
+        const opts = options || {};
+        // в приватную комнату пускаем только тех, кто знает код;
+        // первый вошедший — создатель, он код ещё не видел, ему можно
+        if (!this.isPublic && this.state.players.size > 0) {
+            const given = typeof opts.code === "string" ? opts.code.trim().toUpperCase() : "";
+            if (given !== this.roomCode) {
+                throw new Error("Неверный код комнаты.");
+            }
+        }
+
         const player = new PlayerState();
-        const rawName = options && typeof options.name === "string" ? options.name.trim().slice(0, 20) : "";
+        const rawName = typeof opts.name === "string" ? opts.name.trim().slice(0, 20) : "";
         player.name = rawName || `Игрок ${this.state.players.size + 1}`;
 
         this.state.players.set(client.sessionId, player);
         this.turnOrder.push(client.sessionId);
+        registry.update(this.roomId, { players: this.state.players.size });
 
         this.broadcastEvent(`${player.name} вошёл в комнату.`);
         console.log(`[Комната ${this.roomId}] ${player.name} подключился (${client.sessionId}). Игроков: ${this.state.players.size}`);
@@ -118,6 +166,7 @@ class GameRoom extends Room {
         this.state.players.delete(client.sessionId);
         this.turnOrder = this.turnOrder.filter((id) => id !== client.sessionId);
         this.bets.delete(client.sessionId);
+        registry.update(this.roomId, { players: this.state.players.size });
 
         console.log(`[Комната ${this.roomId}] ${name} отключился.`);
 
@@ -144,6 +193,7 @@ class GameRoom extends Room {
     }
 
     onDispose() {
+        registry.unregister(this.roomId);
         console.log(`[Комната ${this.roomId}] закрыта.`);
     }
 
@@ -158,6 +208,7 @@ class GameRoom extends Room {
 
     startMatch() {
         this.lock();
+        registry.update(this.roomId, { locked: true });
         this.state.round = 1;
         this.state.gameWinnerId = "";
         this.broadcastEvent("Все игроки готовы — матч начинается!");
@@ -422,6 +473,7 @@ class GameRoom extends Room {
 
         this.setPhase("waiting");
         this.unlock();
+        registry.update(this.roomId, { locked: false });
         this.broadcastEvent("Новая партия! Все игроки вернулись в лобби.");
     }
 

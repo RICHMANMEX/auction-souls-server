@@ -1,0 +1,98 @@
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: #0e1a1f;
+    color: #dfeaec;
+}
+
+header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 20px;
+    background: #12242b;
+    border-bottom: 1px solid #24424c;
+}
+
+h1 { margin: 0; font-size: 20px; color: #c9a961; letter-spacing: 1px; }
+
+#status-bar { display: flex; gap: 16px; font-size: 14px; color: #9fb6bb; }
+#code-badge b { color: #c9a961; font-size: 18px; letter-spacing: 2px; }
+
+main {
+    max-width: 1000px;
+    margin: 16px auto;
+    padding: 0 12px;
+}
+
+/* каждый экран — своя сетка; никакой display:contents, он ломает hidden */
+#lobby-screen, #game-screen {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+
+.panel {
+    background: #12242b;
+    border: 1px solid #24424c;
+    border-radius: 6px;
+    padding: 14px;
+}
+
+.panel h2 { margin: 0 0 10px; font-size: 15px; color: #c9a961; }
+
+#log-panel, #gameover-panel { grid-column: 1 / -1; }
+#gameover-panel { text-align: center; }
+
+label { display: block; font-size: 14px; margin-bottom: 8px; }
+
+input, button {
+    font: inherit;
+    padding: 7px 11px;
+    border: 1px solid #35606d;
+    border-radius: 4px;
+    background: #0e1a1f;
+    color: #dfeaec;
+}
+
+input[type="range"] { padding: 0; }
+
+button { cursor: pointer; background: #1b333b; }
+button:hover { border-color: #c9a961; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { background: #c9a961; color: #10202a; border-color: #c9a961; font-weight: bold; }
+button.small { padding: 4px 8px; font-size: 13px; }
+
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+#code-input { width: 90px; text-transform: uppercase; letter-spacing: 3px; text-align: center; }
+
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 6px; border-bottom: 1px solid #24424c; }
+tr.me td:first-child { font-weight: bold; color: #c9a961; }
+tr.dead { opacity: 0.45; text-decoration: line-through; }
+td.code { letter-spacing: 2px; color: #c9a961; }
+
+#item-card { border: 1px dashed #35606d; padding: 10px; text-align: center; }
+#item-card h3 { margin: 0 0 6px; color: #c9a961; }
+#target-list { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; margin-top: 6px; }
+
+.bet-row { display: flex; gap: 8px; align-items: center; }
+.bet-row input[type="range"] { flex: 1; }
+.bet-row input[type="number"] { width: 70px; }
+
+.msg { min-height: 1.2em; margin: 6px 0 0; font-size: 13px; color: #9fb6bb; }
+.msg.error, #bet-msg { color: #ff8080; }
+.hint { color: #7d949a; font-size: 13px; }
+
+#lobby-controls { margin-top: 10px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#leave-btn { margin-top: 10px; }
+
+#log { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; font-size: 13px; }
+#log li { padding: 3px 0; border-bottom: 1px solid #1b333b; }
+
+.hidden { display: none !important; }
+[hidden] { display: none !important; }
