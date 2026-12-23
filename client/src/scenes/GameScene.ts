@@ -1,6 +1,6 @@
 import Phaser from 'phaser';
 import { Client, Room } from '@colyseus/sdk';
-import { GAME_WIDTH, GAME_HEIGHT, PLAYER_POSITIONS } from '../config/gameConfig';
+import { GAME_WIDTH, GAME_HEIGHT } from '../config/gameConfig';
 import { getWebSocketUrl } from '../utils/serverUrl';
 
 const PHASE_LABELS: Record<string, string> = {
@@ -21,6 +21,15 @@ const ITEM_IDS = [
 
 const SNAIL_KEYS = ['snail_left', 'snail_top', 'snail_right'];
 
+// Позиции улиток: боковые подняты выше и сдвинуты к столу
+const SNAIL_POS = [
+  { x: GAME_WIDTH * 0.22, y: GAME_HEIGHT * 0.60 }, // left — выше, ближе к столу
+  { x: GAME_WIDTH * 0.50, y: GAME_HEIGHT * 0.34 }, // top — за столом
+  { x: GAME_WIDTH * 0.78, y: GAME_HEIGHT * 0.60 }  // right — выше, ближе к столу
+];
+const SNAIL_SIZE_SIDE = 260; // боковые — ОДИНАКОВЫЙ размер
+const SNAIL_SIZE_TOP = 210;  // верхняя — чуть меньше
+
 interface PlayerUI {
   seat: Phaser.GameObjects.GameObject;
   nameText: Phaser.GameObjects.Text;
@@ -33,10 +42,12 @@ interface PlayerUI {
   deadOverlay?: Phaser.GameObjects.Text;
 }
 
+const PLAYER_SLOTS = [0, 1, 2, 3];
+
 export class GameScene extends Phaser.Scene {
   private client!: Client;
   private room!: Room;
-  private playerName = 'Женя';
+  private playerName = 'Игрок';
   private playerObjects: PlayerUI[] = [];
   private lastPhase = '';
   private prevHp: Record<string, number> = {};
@@ -47,7 +58,6 @@ export class GameScene extends Phaser.Scene {
   private roundText!: Phaser.GameObjects.Text;
   private phaseText!: Phaser.GameObjects.Text;
 
-  // Карточка лота — без рамки и контейнера
   private itemImage!: Phaser.GameObjects.Image;
   private itemNameText!: Phaser.GameObjects.Text;
   private itemDescText!: Phaser.GameObjects.Text;
@@ -73,21 +83,19 @@ export class GameScene extends Phaser.Scene {
   private logText!: Phaser.GameObjects.Text;
   private logMessages: string[] = [];
 
-  constructor() {
-    super('GameScene');
-  }
+  constructor() { super('GameScene'); }
 
   create() {
     const data = this.scene.settings.data as { room?: Room; playerName?: string } | undefined;
-    this.playerName = data?.playerName || 'Женя';
+    this.playerName = data?.playerName || 'Игрок';
 
-    // Фон и стол
+    // Фон + стол
     this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'bg')
       .setDisplaySize(GAME_WIDTH, GAME_HEIGHT).setDepth(-10);
-    this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'table')
-      .setDisplaySize(760, 520).setDepth(-5);
+    this.add.image(GAME_WIDTH / 2, GAME_HEIGHT * 0.60, 'table')
+      .setDisplaySize(600, 360).setDepth(-5);
 
-    // Анимации эффектов (только если спрайтшиты реально загрузились)
+    // Анимации эффектов
     if (this.textures.exists('fx_damage')) {
       this.anims.create({
         key: 'fx_damage_anim',
@@ -103,7 +111,7 @@ export class GameScene extends Phaser.Scene {
       });
     }
 
-    // Оверлеи хил / урон
+    // Оверлеи
     if (this.textures.exists('overlay_heal')) {
       this.overlayHeal = this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'overlay_heal')
         .setDisplaySize(GAME_WIDTH, GAME_HEIGHT).setAlpha(0).setDepth(50).setVisible(false);
@@ -113,66 +121,108 @@ export class GameScene extends Phaser.Scene {
         .setDisplaySize(GAME_WIDTH, GAME_HEIGHT).setAlpha(0).setDepth(50).setVisible(false);
     }
 
-    // Раунд и фаза
-    this.roundText = this.add.text(20, 20, 'Раунд: —', { fontSize: '18px', color: '#ffffff' });
-    this.phaseText = this.add.text(20, 50, 'Фаза: —', { fontSize: '18px', color: '#dddddd' });
+    // Стрелка назад
+    const back = this.add.text(GAME_WIDTH * 0.035, GAME_HEIGHT * 0.075, '←', {
+      fontSize: '56px', color: '#88aaaa'
+    }).setOrigin(0.5).setInteractive({ useHandCursor: true }).setDepth(50);
+    back.on('pointerover', () => back.setStyle({ color: '#ffffff' }));
+    back.on('pointerout', () => back.setStyle({ color: '#88aaaa' }));
+    back.on('pointerdown', () => this.leaveToLobby());
 
-    // Карточка лота — БЕЗ рамки, только картинка и текст на фоне
-    this.itemImage = this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 150, `item_${ITEM_IDS[0]}`)
-      .setDisplaySize(96, 96).setDepth(5).setVisible(false);
-    this.itemNameText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 40, 'Лот: ???', {
-      fontSize: '28px', color: '#c9a961', fontStyle: 'bold', fontFamily: 'Georgia, serif'
+    // Раунд и фаза
+    this.roundText = this.add.text(120, 20, 'Раунд: —', { fontSize: '18px', color: '#ffffff' });
+    this.phaseText = this.add.text(120, 50, 'Фаза: —', { fontSize: '18px', color: '#dddddd' });
+
+    // Карточка лота — без рамки
+    // Карточка лота — опущена ниже
+    this.itemImage = this.add.image(GAME_WIDTH / 2, GAME_HEIGHT * 0.42, `item_${ITEM_IDS[0]}`)
+      .setDisplaySize(120, 120).setDepth(5).setVisible(false);
+    this.itemNameText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT * 0.56, 'Лот: ???', {
+      fontSize: '32px', color: '#c9a961', fontStyle: 'bold', fontFamily: 'Georgia, serif'
     }).setOrigin(0.5).setDepth(5).setVisible(false);
-    this.itemDescText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, '', {
-      fontSize: '18px', color: '#ffffff', align: 'center', wordWrap: { width: 500 }, fontFamily: 'Georgia, serif'
+    this.itemDescText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT * 0.62, '', {
+      fontSize: '20px', color: '#ffffff', align: 'center', wordWrap: { width: 540 }, fontFamily: 'Georgia, serif'
     }).setOrigin(0.5).setDepth(5).setVisible(false);
-    this.itemPierceBadge = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 40, '⚡ ПРОБИВАЕТ БРОНЮ', {
-      fontSize: '16px', color: '#ff5555', fontStyle: 'bold'
+    this.itemPierceBadge = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT * 0.68, '⚡ ПРОБИВАЕТ БРОНЮ', {
+      fontSize: '18px', color: '#ff5555', fontStyle: 'bold'
     }).setOrigin(0.5).setDepth(5).setVisible(false);
-    this.itemTargetHint = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 65, '⚔ требует выбора цели', {
-      fontSize: '16px', color: '#ffcc66'
+    this.itemTargetHint = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT * 0.72, '⚔ требует выбора цели', {
+      fontSize: '18px', color: '#ffcc66'
     }).setOrigin(0.5).setDepth(5).setVisible(false);
     // Места игроков
-    PLAYER_POSITIONS.forEach((pos, index) => {
+    PLAYER_SLOTS.forEach((slot, index) => {
+      const isMe = index === 0;
       let seat: Phaser.GameObjects.GameObject;
-      if (index === 0) {
-        seat = this.add.rectangle(pos.x, pos.y, 1, 1, 0x000000, 0);
-      } else {
-        seat = this.add.image(pos.x, pos.y, SNAIL_KEYS[index - 1]).setDisplaySize(130, 130);
-      }
-      seat.setDepth(-2);
+      let cx: number, cy: number;
 
-      const nameText = this.add.text(pos.x, pos.y + 78, '...', {
-        fontSize: '18px', color: '#ffffff', fontStyle: 'bold'
+      if (isMe) {
+        seat = this.add.rectangle(GAME_WIDTH / 2, GAME_HEIGHT * 0.60, 1, 1, 0x000000, 0);
+        cx = GAME_WIDTH / 2; cy = GAME_HEIGHT * 0.60;
+        seat.setDepth(-8);
+      } else {
+        const p = SNAIL_POS[index - 1];
+        const snailSize = index === 2 ? SNAIL_SIZE_TOP : SNAIL_SIZE_SIDE;
+        seat = this.add.image(p.x, p.y, SNAIL_KEYS[index - 1]).setDisplaySize(snailSize, snailSize);
+        cx = p.x; cy = p.y;
+        // Верхняя (index 2) — ЗА столом, боковые (1,3) — ПЕРЕД столом
+        seat.setDepth(index === 2 ? -7 : -2);
+      }
+
+      // Координаты HUD
+      let soulX: number, soulY: number, heartsX0: number, heartsY: number, heartSize: number, heartStep: number;
+      let nameX: number, nameY: number, statusY: number, nameSize: number, statusSize: number;
+      let soulSize: number, soulTextSize: string;
+
+      if (isMe) {
+        soulX = GAME_WIDTH * 0.11; soulY = GAME_HEIGHT * 0.90;
+        heartsX0 = GAME_WIDTH * 0.74; heartsY = GAME_HEIGHT * 0.90;
+        heartSize = 40; heartStep = 46;
+        soulSize = 44; soulTextSize = '34px';
+        nameX = GAME_WIDTH / 2; nameY = GAME_HEIGHT * 0.80; statusY = GAME_HEIGHT * 0.85;
+        nameSize = '26px'; statusSize = '20px';
+      } else {
+        // === HUD боковых улиток — ВЕСЬ над головой улитки ===
+        heartSize = 34; heartStep = 42;
+        heartsX0 = cx - 84;          // ряд сердечек по центру над улиткой
+        heartsY = cy - 185;          // самый верх — над головой
+        soulX = cx - 30;
+        soulY = cy - 145;            // огоньки чуть ниже сердечек, но всё ещё над улиткой
+        soulSize = 36; soulTextSize = '28px';
+        nameX = cx; nameY = cy + 135; statusY = cy + 163;
+        nameSize = '24px'; statusSize = '18px';
+      }
+
+      const nameText = this.add.text(nameX, nameY, '...', {
+        fontSize: nameSize, color: '#ffffff', fontStyle: 'bold'
       }).setOrigin(0.5);
 
       const hearts: Phaser.GameObjects.Image[] = [];
       for (let i = 0; i < 5; i++) {
-        const heart = this.add.image(pos.x - 40 + i * 20, pos.y - 82, 'hp_icon')
-          .setDisplaySize(18, 18).setAlpha(0.25);
+        const heart = this.add.image(heartsX0 + i * heartStep, heartsY, 'hp_icon')
+          .setDisplaySize(heartSize, heartSize).setAlpha(0.25);
         hearts.push(heart);
       }
 
-      const soulIcon = this.add.image(pos.x - 30, pos.y - 58, 'soul_icon').setDisplaySize(18, 18);
-      const soulsText = this.add.text(pos.x - 8, pos.y - 58, '0', {
-        fontSize: '17px', color: '#c9a961', fontStyle: 'bold'
+      const soulIcon = this.add.image(soulX, soulY, 'soul_icon').setDisplaySize(soulSize, soulSize);
+      const soulsText = this.add.text(soulX + (isMe ? 32 : 28), soulY, '0', {
+        fontSize: soulTextSize, color: '#c9a961', fontStyle: 'bold'
       }).setOrigin(0, 0.5);
 
-      const armorIcon = this.add.image(pos.x - 30, pos.y - 36, 'armor_icon')
-        .setDisplaySize(18, 18).setVisible(false);
-      const armorText = this.add.text(pos.x - 8, pos.y - 36, '0', {
-        fontSize: '17px', color: '#66ccff', fontStyle: 'bold'
+      const armorIcon = this.add.image(soulX, soulY + (isMe ? 46 : 40), 'armor_icon')
+        .setDisplaySize(isMe ? 36 : 32, isMe ? 36 : 32).setVisible(false);
+      const armorText = this.add.text(soulX + (isMe ? 32 : 28), soulY + (isMe ? 46 : 40), '0', {
+        fontSize: isMe ? '28px' : '24px', color: '#66ccff', fontStyle: 'bold'
       }).setOrigin(0, 0.5).setVisible(false);
 
-      const statusText = this.add.text(pos.x, pos.y + 100, '', {
-        fontSize: '14px', color: '#88ff88'
+      const statusText = this.add.text(nameX, statusY, '', {
+        fontSize: statusSize, color: '#88ff88'
       }).setOrigin(0.5);
 
       this.playerObjects.push({ seat, nameText, hearts, soulIcon, soulsText, armorIcon, armorText, statusText });
     });
 
     // Кнопка готовности
-    this.readyButton = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, '[ Я ГОТОВ ]', {
+    this.readyButton = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT * 0.70, '[ Я ГОТОВ ]', {
       fontSize: '24px', color: '#ffffff', backgroundColor: '#333333', padding: { x: 20, y: 10 }
     }).setOrigin(0.5).setInteractive({ useHandCursor: true }).setDepth(10).setVisible(false);
     this.readyButton.on('pointerover', () => this.readyButton.setStyle({ color: '#c9a961' }));
@@ -180,16 +230,16 @@ export class GameScene extends Phaser.Scene {
     this.readyButton.on('pointerdown', () => this.toggleReady());
 
     // Панель ставок
-    this.betPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT - 80).setDepth(10);
-    const betBg = this.add.rectangle(0, 0, 420, 80, 0x1c1c24, 0.92).setStrokeStyle(2, 0x666666);
-    this.betPanel.add(this.add.text(-185, -12, 'Ваша ставка:', { fontSize: '18px', color: '#ffffff' }).setOrigin(0.5));
-    const minusBtn = this.add.text(-110, -12, '[-]', { fontSize: '24px', color: '#ffffff' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
-    this.betInputText = this.add.text(-60, -12, '0', { fontSize: '26px', color: '#c9a961', fontStyle: 'bold' }).setOrigin(0.5);
-    const plusBtn = this.add.text(-10, -12, '[+]', { fontSize: '24px', color: '#ffffff' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
-    const submitBtn = this.add.text(120, -12, '[ СДЕЛАТЬ СТАВКУ ]', {
+    this.betPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT - 70).setDepth(10);
+    const betBg = this.add.rectangle(0, 0, 440, 70, 0x1c1c24, 0.92).setStrokeStyle(2, 0x666666);
+    this.betPanel.add(this.add.text(-190, -10, 'Ваша ставка:', { fontSize: '18px', color: '#ffffff' }).setOrigin(0.5));
+    const minusBtn = this.add.text(-110, -10, '[-]', { fontSize: '24px', color: '#ffffff' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+    this.betInputText = this.add.text(-60, -10, '0', { fontSize: '26px', color: '#c9a961', fontStyle: 'bold' }).setOrigin(0.5);
+    const plusBtn = this.add.text(-10, -10, '[+]', { fontSize: '24px', color: '#ffffff' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+    const submitBtn = this.add.text(120, -10, '[ СДЕЛАТЬ СТАВКУ ]', {
       fontSize: '16px', color: '#000000', backgroundColor: '#c9a961', padding: { x: 10, y: 6 }
     }).setOrigin(0.5).setInteractive({ useHandCursor: true });
-    this.betErrorMsg = this.add.text(0, 26, '', { fontSize: '14px', color: '#ff5555' }).setOrigin(0.5);
+    this.betErrorMsg = this.add.text(0, 22, '', { fontSize: '14px', color: '#ff5555' }).setOrigin(0.5);
     minusBtn.on('pointerdown', () => this.changeBet(-1));
     plusBtn.on('pointerdown', () => this.changeBet(1));
     submitBtn.on('pointerdown', () => this.submitBet());
@@ -197,9 +247,9 @@ export class GameScene extends Phaser.Scene {
     this.betPanel.setVisible(false);
 
     // Панель выбора цели
-    this.targetPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT - 90).setDepth(10);
+    this.targetPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT - 80).setDepth(10);
     this.targetPanel.setVisible(false);
-    this.targetWaitingText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT - 100, '', {
+    this.targetWaitingText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT - 110, '', {
       fontSize: '20px', color: '#c9a961', fontStyle: 'italic'
     }).setOrigin(0.5).setDepth(10).setVisible(false);
     this.targetTimerText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT - 40, '', {
@@ -221,9 +271,7 @@ export class GameScene extends Phaser.Scene {
     this.gameOverPanel.setVisible(false);
 
     // Журнал
-    this.logText = this.add.text(20, 90, '', {
-      fontSize: '13px', color: '#cccccc', fontFamily: 'monospace'
-    });
+    this.logText = this.add.text(120, 90, '', { fontSize: '13px', color: '#cccccc', fontFamily: 'monospace' });
 
     // Подключение
     if (data?.room) {
@@ -241,7 +289,7 @@ export class GameScene extends Phaser.Scene {
       this.attachRoom();
     } catch (e: any) {
       console.error('Ошибка подключения:', e);
-      this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'Ошибка подключения к серверу!\nПроверь, что сервер запущен.', {
+      this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'Ошибка подключения к серверу!', {
         fontSize: '22px', color: '#ff5555', align: 'center'
       }).setOrigin(0.5).setDepth(200);
     }
@@ -252,7 +300,6 @@ export class GameScene extends Phaser.Scene {
     if ((this.room.state as any).roomCode) {
       this.addLog(`Код комнаты: ${(this.room.state as any).roomCode}`);
     }
-    // ИСПРАВЛЕНО: было "= >" стало "=>"
     this.room.onStateChange(() => this.render());
     this.room.onMessage('event', (msg: any) => this.addLog(msg.text));
     this.room.onMessage('auction_result', (msg: any) => {
@@ -280,7 +327,6 @@ export class GameScene extends Phaser.Scene {
     if (state.roomCode) phaseLabel += `  |  Код: ${state.roomCode}`;
     this.phaseText.setText(phaseLabel);
 
-    // Карточка лота без рамки
     const showItem = ['item_reveal', 'betting', 'result', 'item_action', 'resolution'].includes(phase);
     this.itemImage.setVisible(showItem);
     this.itemNameText.setVisible(showItem);
@@ -290,18 +336,13 @@ export class GameScene extends Phaser.Scene {
 
     if (showItem && state.itemId) {
       const key = `item_${state.itemId}`;
-      if (this.textures.exists(key)) this.itemImage.setTexture(key).setDisplaySize(96, 96);
+      if (this.textures.exists(key)) this.itemImage.setTexture(key).setDisplaySize(120, 120);
       this.itemNameText.setText(`Лот: ${state.itemName || '?'}`);
       this.itemDescText.setText(state.itemDesc || '');
-      if (String(state.itemDesc || '').toLowerCase().includes('пробивает')) {
-        this.itemPierceBadge.setVisible(true);
-      }
-      if (Boolean(state.itemNeedsTarget)) {
-        this.itemTargetHint.setVisible(true);
-      }
+      if (String(state.itemDesc || '').toLowerCase().includes('пробивает')) this.itemPierceBadge.setVisible(true);
+      if (Boolean(state.itemNeedsTarget)) this.itemTargetHint.setVisible(true);
     }
 
-    // Сброс мест
     this.playerObjects.forEach((obj) => {
       obj.seat.setVisible(false);
       obj.seat.setAlpha(1);
@@ -314,65 +355,39 @@ export class GameScene extends Phaser.Scene {
       obj.armorIcon.setVisible(false);
       obj.armorText.setVisible(false);
       obj.statusText.setText('');
-      if (obj.deadOverlay) {
-        obj.deadOverlay.destroy();
-        obj.deadOverlay = undefined;
-      }
+      if (obj.deadOverlay) { obj.deadOverlay.destroy(); obj.deadOverlay = undefined; }
     });
 
     const allPlayers: Array<{ sessionId: string; player: any }> = [];
-    state.players?.forEach((player: any, sessionId: string) => {
-      allPlayers.push({ sessionId, player });
-    });
+    state.players?.forEach((player: any, sessionId: string) => { allPlayers.push({ sessionId, player }); });
 
     const myIndex = allPlayers.findIndex(p => p.sessionId === this.room.sessionId);
     if (myIndex !== -1) {
-      const myPlayer = allPlayers[myIndex];
-      this.fillPlayerSlot(this.playerObjects[0], myPlayer.player, myPlayer.sessionId, phase, state, true);
+      this.fillPlayerSlot(this.playerObjects[0], allPlayers[myIndex].player, allPlayers[myIndex].sessionId, phase, state, true);
     }
-
     const opponents = allPlayers
       .filter(p => p.sessionId !== this.room.sessionId)
       .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
-
     opponents.forEach((opp, idx) => {
-      if (idx < 3) {
-        this.fillPlayerSlot(this.playerObjects[idx + 1], opp.player, opp.sessionId, phase, state, false);
-      }
+      if (idx < 3) this.fillPlayerSlot(this.playerObjects[idx + 1], opp.player, opp.sessionId, phase, state, false);
     });
 
     this.readyButton.setVisible(phase === 'waiting');
-    if (phase === 'waiting' && me) {
-      this.readyButton.setText(me.ready ? '[ НЕ ГОТОВ ]' : '[ Я ГОТОВ ]');
-    }
+    if (phase === 'waiting' && me) this.readyButton.setText(me.ready ? '[ НЕ ГОТОВ ]' : '[ Я ГОТОВ ]');
 
     this.betPanel.setVisible(phase === 'betting' || phase === 'result');
-    if (phase === 'betting' && me && me.hasBet) {
-      this.betErrorMsg.setText('Скрытая ставка принята. Ожидание остальных...');
-    } else if (phase !== 'betting') {
-      this.betErrorMsg.setText('');
-    }
+    if (phase === 'betting' && me && me.hasBet) this.betErrorMsg.setText('Скрытая ставка принята. Ожидание остальных...');
+    else if (phase !== 'betting') this.betErrorMsg.setText('');
 
     if (phase !== this.lastPhase) {
-      if (phase === 'betting') {
-        this.currentBet = 0;
-        this.betInputText.setText('0');
-      }
-      if (phase === 'item_action') {
-        this.buildTargetPanel();
-        this.startTargetTimer();
-      } else {
-        this.clearTargetPanel();
-        this.stopTargetTimer();
-      }
+      if (phase === 'betting') { this.currentBet = 0; this.betInputText.setText('0'); }
+      if (phase === 'item_action') { this.buildTargetPanel(); this.startTargetTimer(); }
+      else { this.clearTargetPanel(); this.stopTargetTimer(); }
       this.lastPhase = phase;
     }
 
-    if (phase === 'game_over') {
-      this.showGameOver();
-    } else {
-      this.gameOverPanel.setVisible(false);
-    }
+    if (phase === 'game_over') this.showGameOver();
+    else this.gameOverPanel.setVisible(false);
   }
 
   private fillPlayerSlot(obj: PlayerUI, player: any, sessionId: string, phase: string, state: any, isMe: boolean) {
@@ -383,22 +398,16 @@ export class GameScene extends Phaser.Scene {
     obj.nameText.setVisible(true);
 
     const hp = Math.max(0, Math.min(5, player.hp || 0));
-    obj.hearts.forEach((h, i) => {
-      h.setAlpha(i < hp ? 1 : 0.25);
-      h.setVisible(true);
-    });
+    obj.hearts.forEach((h, i) => { h.setAlpha(i < hp ? 1 : 0.25); h.setVisible(true); });
 
     obj.soulIcon.setVisible(true);
     obj.soulsText.setText(String(player.souls));
     obj.soulsText.setVisible(true);
 
     if (player.armor > 0) {
-      obj.armorIcon.setVisible(true);
-      obj.armorText.setVisible(true);
-      obj.armorText.setText(String(player.armor));
+      obj.armorIcon.setVisible(true); obj.armorText.setVisible(true); obj.armorText.setText(String(player.armor));
     }
 
-    // Эффекты при изменении HP (оверлей + спрайтшит)
     const prev = this.prevHp[sessionId] ?? player.hp;
     if (player.hp < prev && player.alive) {
       this.showOverlay('damage');
@@ -409,24 +418,18 @@ export class GameScene extends Phaser.Scene {
     }
     if (prev !== player.hp) this.prevHp[sessionId] = player.hp;
 
-    if (phase === 'waiting') {
-      obj.statusText.setText(player.ready ? '✓ ГОТОВ' : 'не готов');
-    } else if (phase === 'betting') {
-      obj.statusText.setText(player.hasBet ? 'ставка сделана (скрыта)' : 'думает...');
-    } else if ((phase === 'result' || phase === 'resolution') && state.auctionWinnerId === sessionId) {
-      obj.statusText.setText('🏆 выиграл лот');
-    } else if (phase === 'item_action' && state.auctionWinnerId === sessionId) {
-      obj.statusText.setText('⚔ выбирает цель');
-    }
+    if (phase === 'waiting') obj.statusText.setText(player.ready ? '✓ ГОТОВ' : 'не готов');
+    else if (phase === 'betting') obj.statusText.setText(player.hasBet ? 'ставка сделана (скрыта)' : 'думает...');
+    else if ((phase === 'result' || phase === 'resolution') && state.auctionWinnerId === sessionId) obj.statusText.setText('🏆 выиграл лот');
+    else if (phase === 'item_action' && state.auctionWinnerId === sessionId) obj.statusText.setText('⚔ выбирает цель');
 
     if (player.alive === false) {
       obj.seat.setAlpha(0.35);
       obj.nameText.setStyle({ color: '#777777' });
       obj.statusText.setText('мёртв');
-      obj.deadOverlay = this.add.text(
-        (obj.seat as any).x, (obj.seat as any).y, '✗',
-        { fontSize: '56px', color: '#ff3333', fontStyle: 'bold' }
-      ).setOrigin(0.5).setDepth(6);
+      obj.deadOverlay = this.add.text((obj.seat as any).x, (obj.seat as any).y, '✗', {
+        fontSize: '70px', color: '#ff3333', fontStyle: 'bold'
+      }).setOrigin(0.5).setDepth(6);
     }
   }
 
@@ -435,18 +438,12 @@ export class GameScene extends Phaser.Scene {
     if (!overlay) return;
     overlay.setVisible(true);
     overlay.setAlpha(0.7);
-    this.tweens.add({
-      targets: overlay,
-      alpha: 0,
-      duration: 800,
-      ease: 'Linear',
-      onComplete: () => overlay.setVisible(false)
-    });
+    this.tweens.add({ targets: overlay, alpha: 0, duration: 800, ease: 'Linear', onComplete: () => overlay.setVisible(false) });
   }
 
   private playEffect(textureKey: string, animKey: string, x: number, y: number) {
     if (!this.textures.exists(textureKey) || !this.anims.exists(animKey)) return;
-    const fx = this.add.sprite(x, y, textureKey).setDepth(20).setDisplaySize(120, 120);
+    const fx = this.add.sprite(x, y, textureKey).setDepth(20).setDisplaySize(140, 140);
     fx.play(animKey);
     fx.once('animationcomplete', () => fx.destroy());
   }
@@ -455,20 +452,15 @@ export class GameScene extends Phaser.Scene {
     if (!this.room) return;
     const state = this.room.state as any;
     this.clearTargetPanel();
-
     if (state.auctionWinnerId !== this.room.sessionId) {
       const winner = state.players?.get(state.auctionWinnerId);
       this.targetWaitingText.setText(`${winner ? winner.name : 'Победитель'} выбирает цель…`);
       this.targetWaitingText.setVisible(true);
       return;
     }
-
     const bg = this.add.rectangle(0, 0, 520, 110, 0x1c1c24, 0.95).setStrokeStyle(2, 0x8b0000);
-    const title = this.add.text(0, -35, 'Выберите цель для предмета:', {
-      fontSize: '18px', color: '#c9a961', fontStyle: 'bold'
-    }).setOrigin(0.5);
+    const title = this.add.text(0, -35, 'Выберите цель для предмета:', { fontSize: '18px', color: '#c9a961', fontStyle: 'bold' }).setOrigin(0.5);
     this.targetPanel.add([bg, title]);
-
     let btnX = -160;
     state.players?.forEach((player: any, sessionId: string) => {
       if (sessionId === this.room.sessionId) return;
@@ -482,15 +474,10 @@ export class GameScene extends Phaser.Scene {
       this.targetPanel.add(btn);
       btnX += 160;
     });
-
     this.targetPanel.setVisible(true);
   }
 
-  private clearTargetPanel() {
-    this.targetPanel.removeAll(true);
-    this.targetPanel.setVisible(false);
-    this.targetWaitingText.setVisible(false);
-  }
+  private clearTargetPanel() { this.targetPanel.removeAll(true); this.targetPanel.setVisible(false); this.targetWaitingText.setVisible(false); }
 
   private startTargetTimer() {
     this.stopTargetTimer();
@@ -499,25 +486,18 @@ export class GameScene extends Phaser.Scene {
     this.targetTimerText.setVisible(true);
     this.targetTimer = this.time.addEvent({
       delay: 1000, repeat: 9,
-      callback: () => {
-        this.targetSeconds--;
-        this.targetTimerText.setText(`Осталось: ${this.targetSeconds} с`);
-      }
+      callback: () => { this.targetSeconds--; this.targetTimerText.setText(`Осталось: ${this.targetSeconds} с`); }
     });
   }
 
   private stopTargetTimer() {
-    if (this.targetTimer) {
-      this.targetTimer.destroy();
-      this.targetTimer = undefined;
-    }
+    if (this.targetTimer) { this.targetTimer.destroy(); this.targetTimer = undefined; }
     this.targetTimerText.setVisible(false);
   }
 
   private showGameOver() {
     if (!this.room) return;
     const state = this.room.state as any;
-
     if (state.gameWinnerId === this.room.sessionId) {
       this.gameOverTitle.setText('🏆 ВЫ ПОБЕДИЛИ!');
       this.gameOverSubtitle.setText('Ваша душа осталась последней.');
@@ -532,12 +512,7 @@ export class GameScene extends Phaser.Scene {
     this.gameOverPanel.setVisible(true);
   }
 
-  private toggleReady() {
-    if (!this.room) return;
-    const me = this.room.state.players?.get(this.room.sessionId);
-    if (me) this.room.send('ready', { value: !me.ready });
-  }
-
+  private toggleReady() { if (!this.room) return; const me = this.room.state.players?.get(this.room.sessionId); if (me) this.room.send('ready', { value: !me.ready }); }
   private changeBet(delta: number) {
     if (!this.room) return;
     const me = this.room.state.players?.get(this.room.sessionId);
@@ -546,32 +521,9 @@ export class GameScene extends Phaser.Scene {
     this.betInputText.setText(String(this.currentBet));
     this.betErrorMsg.setText('');
   }
-
-  private submitBet() {
-    if (!this.room) return;
-    const me = this.room.state.players?.get(this.room.sessionId);
-    if (!me || me.hasBet) return;
-    this.room.send('bet', { amount: this.currentBet });
-  }
-
-  private chooseTarget(targetId: string) {
-    if (!this.room) return;
-    this.room.send('choose_target', { targetId });
-    this.addLog('✓ Цель выбрана.');
-    this.clearTargetPanel();
-    this.stopTargetTimer();
-  }
-
-  private restartGame() {
-    if (!this.room) return;
-    this.room.send('restart');
-    this.gameOverPanel.setVisible(false);
-    this.scene.start('LobbyScene', { playerName: this.playerName });
-  }
-
-  private addLog(text: string) {
-    this.logMessages.unshift(text);
-    if (this.logMessages.length > 10) this.logMessages.pop();
-    this.logText.setText(this.logMessages.join('\n'));
-  }
+  private submitBet() { if (!this.room) return; const me = this.room.state.players?.get(this.room.sessionId); if (!me || me.hasBet) return; this.room.send('bet', { amount: this.currentBet }); }
+  private chooseTarget(targetId: string) { if (!this.room) return; this.room.send('choose_target', { targetId }); this.addLog('✓ Цель выбрана.'); this.clearTargetPanel(); this.stopTargetTimer(); }
+  private restartGame() { if (!this.room) return; this.room.send('restart'); this.gameOverPanel.setVisible(false); this.scene.start('LobbyScene', { playerName: this.playerName }); }
+  private leaveToLobby() { if (this.room) this.room.leave(false); this.scene.start('LobbyScene', { playerName: this.playerName }); }
+  private addLog(text: string) { this.logMessages.unshift(text); if (this.logMessages.length > 10) this.logMessages.pop(); this.logText.setText(this.logMessages.join('\n')); }
 }
