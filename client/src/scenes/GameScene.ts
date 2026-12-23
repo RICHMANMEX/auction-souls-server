@@ -1,17 +1,8 @@
 import Phaser from 'phaser';
 import { Client, Room } from '@colyseus/sdk';
 import { GAME_WIDTH, GAME_HEIGHT, PLAYER_POSITIONS } from '../config/gameConfig';
+import { getWebSocketUrl } from '../utils/serverUrl';
 
-// === Автоматический адрес сервера ===
-const getWebSocketUrl = (): string => {
-  const host = window.location.hostname;
-  if (host.includes('onrender.com')) return `wss://${host}`;
-  if (host.includes('devtunnels.ms')) return `wss://${host.replace('-5173', '-2567')}`;
-  const protocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-  return `${protocol}${host}:2567`;
-};
-
-// === Подписи всех 7 фаз Стадии 4 ===
 const PHASE_LABELS: Record<string, string> = {
   waiting: 'Ожидание игроков (лобби)',
   item_reveal: 'Показ лота раунда',
@@ -28,7 +19,6 @@ const ITEM_IDS = [
   'potion', 'white_pearl', 'black_pearl'
 ];
 
-// Места 1,2,3 — улитки соперников (слева, сверху, справа)
 const SNAIL_KEYS = ['snail_left', 'snail_top', 'snail_right'];
 
 interface PlayerUI {
@@ -49,11 +39,15 @@ export class GameScene extends Phaser.Scene {
   private playerName = 'Женя';
   private playerObjects: PlayerUI[] = [];
   private lastPhase = '';
+  private prevHp: Record<string, number> = {};
+
+  private overlayHeal?: Phaser.GameObjects.Image;
+  private overlayDamage?: Phaser.GameObjects.Image;
 
   private roundText!: Phaser.GameObjects.Text;
   private phaseText!: Phaser.GameObjects.Text;
 
-  private itemCard!: Phaser.GameObjects.Container;
+  // Карточка лота — без рамки и контейнера
   private itemImage!: Phaser.GameObjects.Image;
   private itemNameText!: Phaser.GameObjects.Text;
   private itemDescText!: Phaser.GameObjects.Text;
@@ -84,47 +78,67 @@ export class GameScene extends Phaser.Scene {
   }
 
   create() {
-    const data = this.scene.settings.data as { playerName?: string } | undefined;
-    this.playerName = (data && data.playerName) || 'Женя';
+    const data = this.scene.settings.data as { room?: Room; playerName?: string } | undefined;
+    this.playerName = data?.playerName || 'Женя';
 
-    // 1. Фон игры и стол (арт Ильи)
+    // Фон и стол
     this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'bg')
       .setDisplaySize(GAME_WIDTH, GAME_HEIGHT).setDepth(-10);
     this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'table')
       .setDisplaySize(760, 520).setDepth(-5);
 
-    // 2. Раунд и фаза
+    // Анимации эффектов (только если спрайтшиты реально загрузились)
+    if (this.textures.exists('fx_damage')) {
+      this.anims.create({
+        key: 'fx_damage_anim',
+        frames: this.anims.generateFrameNumbers('fx_damage', { start: 0, end: 5 }),
+        frameRate: 12, repeat: 0
+      });
+    }
+    if (this.textures.exists('fx_base')) {
+      this.anims.create({
+        key: 'fx_base_anim',
+        frames: this.anims.generateFrameNumbers('fx_base', { start: 0, end: 5 }),
+        frameRate: 12, repeat: 0
+      });
+    }
+
+    // Оверлеи хил / урон
+    if (this.textures.exists('overlay_heal')) {
+      this.overlayHeal = this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'overlay_heal')
+        .setDisplaySize(GAME_WIDTH, GAME_HEIGHT).setAlpha(0).setDepth(50).setVisible(false);
+    }
+    if (this.textures.exists('overlay_damage')) {
+      this.overlayDamage = this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'overlay_damage')
+        .setDisplaySize(GAME_WIDTH, GAME_HEIGHT).setAlpha(0).setDepth(50).setVisible(false);
+    }
+
+    // Раунд и фаза
     this.roundText = this.add.text(20, 20, 'Раунд: —', { fontSize: '18px', color: '#ffffff' });
     this.phaseText = this.add.text(20, 50, 'Фаза: —', { fontSize: '18px', color: '#dddddd' });
 
-    // 3. Карточка лота в центре стола
-    this.itemCard = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT / 2).setDepth(5);
-    const cardBg = this.add.rectangle(0, 0, 320, 210, 0x1c1c24, 0.92).setStrokeStyle(2, 0xc9a961);
-    this.itemImage = this.add.image(0, -45, `item_${ITEM_IDS[0]}`).setDisplaySize(64, 64);
-    this.itemNameText = this.add.text(0, 5, 'Лот: ???', {
-      fontSize: '22px', color: '#c9a961', fontStyle: 'bold'
-    }).setOrigin(0.5);
-    this.itemDescText = this.add.text(0, 35, '', {
-      fontSize: '14px', color: '#ffffff', align: 'center', wordWrap: { width: 290 }
-    }).setOrigin(0.5);
-    this.itemPierceBadge = this.add.text(0, 75, '⚡ ПРОБИВАЕТ БРОНЮ', {
-      fontSize: '13px', color: '#ff5555', fontStyle: 'bold'
-    }).setOrigin(0.5).setVisible(false);
-    this.itemTargetHint = this.add.text(0, 93, '⚔ требует выбора цели', {
-      fontSize: '13px', color: '#ffcc66'
-    }).setOrigin(0.5).setVisible(false);
-    this.itemCard.add([cardBg, this.itemImage, this.itemNameText, this.itemDescText, this.itemPierceBadge, this.itemTargetHint]);
-    this.itemCard.setVisible(false);
-
-    // 4. Места игроков: 0 = ТЫ (невидимый placeholder), места 1–3 = улитки соперников
+    // Карточка лота — БЕЗ рамки, только картинка и текст на фоне
+    this.itemImage = this.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 150, `item_${ITEM_IDS[0]}`)
+      .setDisplaySize(96, 96).setDepth(5).setVisible(false);
+    this.itemNameText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 40, 'Лот: ???', {
+      fontSize: '28px', color: '#c9a961', fontStyle: 'bold', fontFamily: 'Georgia, serif'
+    }).setOrigin(0.5).setDepth(5).setVisible(false);
+    this.itemDescText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, '', {
+      fontSize: '18px', color: '#ffffff', align: 'center', wordWrap: { width: 500 }, fontFamily: 'Georgia, serif'
+    }).setOrigin(0.5).setDepth(5).setVisible(false);
+    this.itemPierceBadge = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 40, '⚡ ПРОБИВАЕТ БРОНЮ', {
+      fontSize: '16px', color: '#ff5555', fontStyle: 'bold'
+    }).setOrigin(0.5).setDepth(5).setVisible(false);
+    this.itemTargetHint = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 65, '⚔ требует выбора цели', {
+      fontSize: '16px', color: '#ffcc66'
+    }).setOrigin(0.5).setDepth(5).setVisible(false);
+    // Места игроков
     PLAYER_POSITIONS.forEach((pos, index) => {
       let seat: Phaser.GameObjects.GameObject;
       if (index === 0) {
-        // ТЫ: спрайта нет вообще, только невидимая точка-якорь для имени/HP/душ
         seat = this.add.rectangle(pos.x, pos.y, 1, 1, 0x000000, 0);
       } else {
-        seat = this.add.image(pos.x, pos.y, SNAIL_KEYS[index - 1])
-          .setDisplaySize(130, 130);
+        seat = this.add.image(pos.x, pos.y, SNAIL_KEYS[index - 1]).setDisplaySize(130, 130);
       }
       seat.setDepth(-2);
 
@@ -132,7 +146,6 @@ export class GameScene extends Phaser.Scene {
         fontSize: '18px', color: '#ffffff', fontStyle: 'bold'
       }).setOrigin(0.5);
 
-      // 5 сердечек HP (Стадия 4: maxHp = 5)
       const hearts: Phaser.GameObjects.Image[] = [];
       for (let i = 0; i < 5; i++) {
         const heart = this.add.image(pos.x - 40 + i * 20, pos.y - 82, 'hp_icon')
@@ -140,13 +153,11 @@ export class GameScene extends Phaser.Scene {
         hearts.push(heart);
       }
 
-      // Души: иконка + число (разведены по координатам)
       const soulIcon = this.add.image(pos.x - 30, pos.y - 58, 'soul_icon').setDisplaySize(18, 18);
       const soulsText = this.add.text(pos.x - 8, pos.y - 58, '0', {
         fontSize: '17px', color: '#c9a961', fontStyle: 'bold'
       }).setOrigin(0, 0.5);
 
-      // Броня: раковина + число (иконку НЕ повторяем N раз)
       const armorIcon = this.add.image(pos.x - 30, pos.y - 36, 'armor_icon')
         .setDisplaySize(18, 18).setVisible(false);
       const armorText = this.add.text(pos.x - 8, pos.y - 36, '0', {
@@ -160,7 +171,7 @@ export class GameScene extends Phaser.Scene {
       this.playerObjects.push({ seat, nameText, hearts, soulIcon, soulsText, armorIcon, armorText, statusText });
     });
 
-    // 5. Кнопка готовности (лобби)
+    // Кнопка готовности
     this.readyButton = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, '[ Я ГОТОВ ]', {
       fontSize: '24px', color: '#ffffff', backgroundColor: '#333333', padding: { x: 20, y: 10 }
     }).setOrigin(0.5).setInteractive({ useHandCursor: true }).setDepth(10).setVisible(false);
@@ -168,7 +179,7 @@ export class GameScene extends Phaser.Scene {
     this.readyButton.on('pointerout', () => this.readyButton.setStyle({ color: '#ffffff' }));
     this.readyButton.on('pointerdown', () => this.toggleReady());
 
-    // 6. Панель скрытой ставки
+    // Панель ставок
     this.betPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT - 80).setDepth(10);
     const betBg = this.add.rectangle(0, 0, 420, 80, 0x1c1c24, 0.92).setStrokeStyle(2, 0x666666);
     this.betPanel.add(this.add.text(-185, -12, 'Ваша ставка:', { fontSize: '18px', color: '#ffffff' }).setOrigin(0.5));
@@ -185,7 +196,7 @@ export class GameScene extends Phaser.Scene {
     this.betPanel.add([betBg, minusBtn, this.betInputText, plusBtn, submitBtn, this.betErrorMsg]);
     this.betPanel.setVisible(false);
 
-    // 7. Панель выбора цели + текст ожидания + таймер
+    // Панель выбора цели
     this.targetPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT - 90).setDepth(10);
     this.targetPanel.setVisible(false);
     this.targetWaitingText = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT - 100, '', {
@@ -195,7 +206,7 @@ export class GameScene extends Phaser.Scene {
       fontSize: '15px', color: '#999999'
     }).setOrigin(0.5).setDepth(10).setVisible(false);
 
-    // 8. Экран окончания партии
+    // Экран окончания партии
     this.gameOverPanel = this.add.container(GAME_WIDTH / 2, GAME_HEIGHT / 2).setDepth(100);
     const goBg = this.add.rectangle(0, 0, GAME_WIDTH, GAME_HEIGHT, 0x000000, 0.85);
     this.gameOverTitle = this.add.text(0, -70, '', { fontSize: '52px', color: '#c9a961', fontStyle: 'bold' }).setOrigin(0.5);
@@ -209,39 +220,25 @@ export class GameScene extends Phaser.Scene {
     this.gameOverPanel.add([goBg, this.gameOverTitle, this.gameOverSubtitle, restartBtn]);
     this.gameOverPanel.setVisible(false);
 
-    // 9. Журнал событий
+    // Журнал
     this.logText = this.add.text(20, 90, '', {
       fontSize: '13px', color: '#cccccc', fontFamily: 'monospace'
     });
 
-    this.connectToServer();
+    // Подключение
+    if (data?.room) {
+      this.room = data.room;
+      this.attachRoom();
+    } else {
+      this.connectToServer();
+    }
   }
 
-  // ================= СЕТЬ =================
   private async connectToServer() {
     try {
       this.client = new Client(getWebSocketUrl());
       this.room = await this.client.joinOrCreate('game', { name: this.playerName });
-      this.addLog(`✓ Подключился! ID: ${this.room.sessionId}`);
-
-      this.room.onStateChange(() => this.render());
-
-      this.room.onMessage('event', (msg: any) => this.addLog(msg.text));
-
-      this.room.onMessage('auction_result', (msg: any) => {
-        const parts = Object.entries(msg.bets).map(([id, bet]) => {
-          const p = this.room.state.players.get(id);
-          return `${p ? p.name : id}: ${bet}`;
-        });
-        this.addLog(`🏆 Ставки раскрыты [${parts.join(', ')}]. Победитель: ${msg.winnerName} (${msg.winnerBet} душ)`);
-      });
-
-      this.room.onMessage('error', (msg: any) => {
-        this.betErrorMsg.setText(msg.text);
-        this.addLog(`❌ Ошибка: ${msg.text}`);
-      });
-
-      this.room.onLeave(() => this.addLog('✗ Соединение с комнатой закрыто.'));
+      this.attachRoom();
     } catch (e: any) {
       console.error('Ошибка подключения:', e);
       this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, 'Ошибка подключения к серверу!\nПроверь, что сервер запущен.', {
@@ -250,30 +247,61 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // ================= ОТРИСОВКА СОСТОЯНИЯ =================
+  private attachRoom() {
+    this.addLog(`✓ Подключился! ID: ${this.room.sessionId}`);
+    if ((this.room.state as any).roomCode) {
+      this.addLog(`Код комнаты: ${(this.room.state as any).roomCode}`);
+    }
+    // ИСПРАВЛЕНО: было "= >" стало "=>"
+    this.room.onStateChange(() => this.render());
+    this.room.onMessage('event', (msg: any) => this.addLog(msg.text));
+    this.room.onMessage('auction_result', (msg: any) => {
+      const parts = Object.entries(msg.bets).map(([id, bet]) => {
+        const p = this.room.state.players.get(id);
+        return `${p ? p.name : id}: ${bet}`;
+      });
+      this.addLog(`🏆 Ставки раскрыты [${parts.join(', ')}]. Победитель: ${msg.winnerName} (${msg.winnerBet} душ)`);
+    });
+    this.room.onMessage('error', (msg: any) => {
+      this.betErrorMsg.setText(msg.text);
+      this.addLog(`❌ Ошибка: ${msg.text}`);
+    });
+    this.room.onLeave(() => this.addLog('✗ Соединение с комнатой закрыто.'));
+  }
+
   private render() {
     if (!this.room) return;
-    const state = this.room.state;
-    const me = state.players.get(this.room.sessionId);
+    const state = this.room.state as any;
+    const me = state.players?.get(this.room.sessionId);
     const phase: string = state.phase;
 
-    // --- Раунд и фаза ---
     this.roundText.setText(phase === 'waiting' ? 'Раунд: —' : `Раунд: ${state.round}`);
-    this.phaseText.setText(`Фаза: ${PHASE_LABELS[phase] || phase}`);
+    let phaseLabel = `Фаза: ${PHASE_LABELS[phase] || phase}`;
+    if (state.roomCode) phaseLabel += `  |  Код: ${state.roomCode}`;
+    this.phaseText.setText(phaseLabel);
 
-    // --- Карточка лота ---
+    // Карточка лота без рамки
     const showItem = ['item_reveal', 'betting', 'result', 'item_action', 'resolution'].includes(phase);
-    this.itemCard.setVisible(showItem);
+    this.itemImage.setVisible(showItem);
+    this.itemNameText.setVisible(showItem);
+    this.itemDescText.setVisible(showItem);
+    this.itemPierceBadge.setVisible(false);
+    this.itemTargetHint.setVisible(false);
+
     if (showItem && state.itemId) {
       const key = `item_${state.itemId}`;
-      if (this.textures.exists(key)) this.itemImage.setTexture(key).setDisplaySize(64, 64);
+      if (this.textures.exists(key)) this.itemImage.setTexture(key).setDisplaySize(96, 96);
       this.itemNameText.setText(`Лот: ${state.itemName || '?'}`);
       this.itemDescText.setText(state.itemDesc || '');
-      this.itemPierceBadge.setVisible(String(state.itemDesc || '').toLowerCase().includes('пробивает'));
-      this.itemTargetHint.setVisible(Boolean(state.itemNeedsTarget));
+      if (String(state.itemDesc || '').toLowerCase().includes('пробивает')) {
+        this.itemPierceBadge.setVisible(true);
+      }
+      if (Boolean(state.itemNeedsTarget)) {
+        this.itemTargetHint.setVisible(true);
+      }
     }
 
-    // --- Сброс мест игроков ---
+    // Сброс мест
     this.playerObjects.forEach((obj) => {
       obj.seat.setVisible(false);
       obj.seat.setAlpha(1);
@@ -292,41 +320,32 @@ export class GameScene extends Phaser.Scene {
       }
     });
 
-    // --- Детерминированное распределение мест ---
-    // Собираем всех игроков в массив
     const allPlayers: Array<{ sessionId: string; player: any }> = [];
-    state.players.forEach((player: any, sessionId: string) => {
+    state.players?.forEach((player: any, sessionId: string) => {
       allPlayers.push({ sessionId, player });
     });
 
-    // Находим себя
     const myIndex = allPlayers.findIndex(p => p.sessionId === this.room.sessionId);
-    if (myIndex === -1) return; // ещё не подключился
+    if (myIndex !== -1) {
+      const myPlayer = allPlayers[myIndex];
+      this.fillPlayerSlot(this.playerObjects[0], myPlayer.player, myPlayer.sessionId, phase, state, true);
+    }
 
-    // Мой объект всегда на позиции 0 (снизу)
-    const myPlayer = allPlayers[myIndex];
-    const myObj = this.playerObjects[0];
-    this.fillPlayerSlot(myObj, myPlayer.player, myPlayer.sessionId, phase, true);
-
-    // Соперники: сортируем по sessionId (детерминированно) и занимаем позиции 1, 2, 3
     const opponents = allPlayers
       .filter(p => p.sessionId !== this.room.sessionId)
       .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
 
     opponents.forEach((opp, idx) => {
       if (idx < 3) {
-        const obj = this.playerObjects[idx + 1];
-        this.fillPlayerSlot(obj, opp.player, opp.sessionId, phase, false);
+        this.fillPlayerSlot(this.playerObjects[idx + 1], opp.player, opp.sessionId, phase, state, false);
       }
     });
 
-    // --- Кнопка готовности ---
     this.readyButton.setVisible(phase === 'waiting');
     if (phase === 'waiting' && me) {
       this.readyButton.setText(me.ready ? '[ НЕ ГОТОВ ]' : '[ Я ГОТОВ ]');
     }
 
-    // --- Панель ставок ---
     this.betPanel.setVisible(phase === 'betting' || phase === 'result');
     if (phase === 'betting' && me && me.hasBet) {
       this.betErrorMsg.setText('Скрытая ставка принята. Ожидание остальных...');
@@ -334,7 +353,6 @@ export class GameScene extends Phaser.Scene {
       this.betErrorMsg.setText('');
     }
 
-    // --- Смена фазы: сброс ставки, панель цели, таймер ---
     if (phase !== this.lastPhase) {
       if (phase === 'betting') {
         this.currentBet = 0;
@@ -350,7 +368,6 @@ export class GameScene extends Phaser.Scene {
       this.lastPhase = phase;
     }
 
-    // --- Экран финала ---
     if (phase === 'game_over') {
       this.showGameOver();
     } else {
@@ -358,14 +375,9 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // Заполняет одно место игроком
-  private fillPlayerSlot(obj: PlayerUI, player: any, sessionId: string, phase: string, isMe: boolean) {
-    // Для своего места (index 0) seat — это невидимый placeholder
-    if (this.playerObjects.indexOf(obj) === 0) {
-      obj.seat.setVisible(false);
-    } else {
-      obj.seat.setVisible(true);
-    }
+  private fillPlayerSlot(obj: PlayerUI, player: any, sessionId: string, phase: string, state: any, isMe: boolean) {
+    const objIndex = this.playerObjects.indexOf(obj);
+    obj.seat.setVisible(objIndex !== 0);
 
     obj.nameText.setText(player.name || '???');
     obj.nameText.setVisible(true);
@@ -386,7 +398,17 @@ export class GameScene extends Phaser.Scene {
       obj.armorText.setText(String(player.armor));
     }
 
-    // Статусы по фазам
+    // Эффекты при изменении HP (оверлей + спрайтшит)
+    const prev = this.prevHp[sessionId] ?? player.hp;
+    if (player.hp < prev && player.alive) {
+      this.showOverlay('damage');
+      this.playEffect('fx_damage', 'fx_damage_anim', (obj.seat as any).x, (obj.seat as any).y);
+    } else if (player.hp > prev && player.alive) {
+      this.showOverlay('heal');
+      this.playEffect('fx_base', 'fx_base_anim', (obj.seat as any).x, (obj.seat as any).y);
+    }
+    if (prev !== player.hp) this.prevHp[sessionId] = player.hp;
+
     if (phase === 'waiting') {
       obj.statusText.setText(player.ready ? '✓ ГОТОВ' : 'не готов');
     } else if (phase === 'betting') {
@@ -397,7 +419,6 @@ export class GameScene extends Phaser.Scene {
       obj.statusText.setText('⚔ выбирает цель');
     }
 
-    // Мёртвые: затемняем, перечёркиваем
     if (player.alive === false) {
       obj.seat.setAlpha(0.35);
       obj.nameText.setStyle({ color: '#777777' });
@@ -409,14 +430,34 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // ================= ВЫБОР ЦЕЛИ =================
+  private showOverlay(type: 'heal' | 'damage') {
+    const overlay = type === 'heal' ? this.overlayHeal : this.overlayDamage;
+    if (!overlay) return;
+    overlay.setVisible(true);
+    overlay.setAlpha(0.7);
+    this.tweens.add({
+      targets: overlay,
+      alpha: 0,
+      duration: 800,
+      ease: 'Linear',
+      onComplete: () => overlay.setVisible(false)
+    });
+  }
+
+  private playEffect(textureKey: string, animKey: string, x: number, y: number) {
+    if (!this.textures.exists(textureKey) || !this.anims.exists(animKey)) return;
+    const fx = this.add.sprite(x, y, textureKey).setDepth(20).setDisplaySize(120, 120);
+    fx.play(animKey);
+    fx.once('animationcomplete', () => fx.destroy());
+  }
+
   private buildTargetPanel() {
     if (!this.room) return;
-    const state = this.room.state;
+    const state = this.room.state as any;
     this.clearTargetPanel();
 
     if (state.auctionWinnerId !== this.room.sessionId) {
-      const winner = state.players.get(state.auctionWinnerId);
+      const winner = state.players?.get(state.auctionWinnerId);
       this.targetWaitingText.setText(`${winner ? winner.name : 'Победитель'} выбирает цель…`);
       this.targetWaitingText.setVisible(true);
       return;
@@ -429,10 +470,9 @@ export class GameScene extends Phaser.Scene {
     this.targetPanel.add([bg, title]);
 
     let btnX = -160;
-    state.players.forEach((player: any, sessionId: string) => {
+    state.players?.forEach((player: any, sessionId: string) => {
       if (sessionId === this.room.sessionId) return;
       if (player.alive === false) return;
-
       const btn = this.add.text(btnX, 15, `[ ${player.name} ]`, {
         fontSize: '17px', color: '#ffffff', backgroundColor: '#8b0000', padding: { x: 10, y: 6 }
       }).setOrigin(0.5).setInteractive({ useHandCursor: true });
@@ -458,8 +498,7 @@ export class GameScene extends Phaser.Scene {
     this.targetTimerText.setText(`Осталось: ${this.targetSeconds} с`);
     this.targetTimerText.setVisible(true);
     this.targetTimer = this.time.addEvent({
-      delay: 1000,
-      repeat: 9,
+      delay: 1000, repeat: 9,
       callback: () => {
         this.targetSeconds--;
         this.targetTimerText.setText(`Осталось: ${this.targetSeconds} с`);
@@ -475,16 +514,15 @@ export class GameScene extends Phaser.Scene {
     this.targetTimerText.setVisible(false);
   }
 
-  // ================= ФИНАЛ =================
   private showGameOver() {
     if (!this.room) return;
-    const state = this.room.state;
+    const state = this.room.state as any;
 
     if (state.gameWinnerId === this.room.sessionId) {
       this.gameOverTitle.setText('🏆 ВЫ ПОБЕДИЛИ!');
       this.gameOverSubtitle.setText('Ваша душа осталась последней.');
     } else if (state.gameWinnerId && state.gameWinnerId !== '') {
-      const winner = state.players.get(state.gameWinnerId);
+      const winner = state.players?.get(state.gameWinnerId);
       this.gameOverTitle.setText('Партия окончена');
       this.gameOverSubtitle.setText(`Победитель: ${winner ? winner.name : '???'}`);
     } else {
@@ -494,16 +532,15 @@ export class GameScene extends Phaser.Scene {
     this.gameOverPanel.setVisible(true);
   }
 
-  // ================= ДЕЙСТВИЯ ИГРОКА =================
   private toggleReady() {
     if (!this.room) return;
-    const me = this.room.state.players.get(this.room.sessionId);
+    const me = this.room.state.players?.get(this.room.sessionId);
     if (me) this.room.send('ready', { value: !me.ready });
   }
 
   private changeBet(delta: number) {
     if (!this.room) return;
-    const me = this.room.state.players.get(this.room.sessionId);
+    const me = this.room.state.players?.get(this.room.sessionId);
     if (!me || me.hasBet) return;
     this.currentBet = Phaser.Math.Clamp(this.currentBet + delta, 0, me.souls);
     this.betInputText.setText(String(this.currentBet));
@@ -512,7 +549,7 @@ export class GameScene extends Phaser.Scene {
 
   private submitBet() {
     if (!this.room) return;
-    const me = this.room.state.players.get(this.room.sessionId);
+    const me = this.room.state.players?.get(this.room.sessionId);
     if (!me || me.hasBet) return;
     this.room.send('bet', { amount: this.currentBet });
   }
@@ -529,6 +566,7 @@ export class GameScene extends Phaser.Scene {
     if (!this.room) return;
     this.room.send('restart');
     this.gameOverPanel.setVisible(false);
+    this.scene.start('LobbyScene', { playerName: this.playerName });
   }
 
   private addLog(text: string) {
